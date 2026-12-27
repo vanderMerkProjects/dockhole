@@ -1,6 +1,7 @@
 package syncer
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
@@ -99,13 +100,35 @@ func (f *fakePihole) Delete(_ context.Context, e pihole.Entry) error {
 
 // ── harness ────────────────────────────────────────────────────────────────
 
+// lockedBuffer collects log output; the runner logs from several goroutines.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+// take returns what was logged since the last call.
+func (b *lockedBuffer) take() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	s := b.buf.String()
+	b.buf.Reset()
+	return s
+}
+
 type harness struct {
-	t   *testing.T
-	cfg *config.Config
-	dk  *fakeDocker
-	ph  *fakePihole
-	st  *state.State
-	eng *Engine
+	t    *testing.T
+	logs *lockedBuffer
+	cfg  *config.Config
+	dk   *fakeDocker
+	ph   *fakePihole
+	st   *state.State
+	eng  *Engine
 }
 
 func baseConfig() *config.Config {
@@ -133,8 +156,8 @@ func newHarness(t *testing.T, mutate ...func(*config.Config)) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &harness{t: t, cfg: cfg, dk: &fakeDocker{containers: map[string]docker.Container{}}, ph: &fakePihole{}, st: st}
-	h.eng = New(cfg, h.dk, h.ph, st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h := &harness{t: t, logs: &lockedBuffer{}, cfg: cfg, dk: &fakeDocker{containers: map[string]docker.Container{}}, ph: &fakePihole{}, st: st}
+	h.eng = New(cfg, h.dk, h.ph, st, slog.New(slog.NewTextHandler(h.logs, nil)))
 	return h
 }
 
@@ -459,6 +482,80 @@ func TestDryRunWritesNothing(t *testing.T) {
 	if err != nil || len(reloaded.Records) != 0 {
 		t.Fatalf("dry run saved state: %v %v", reloaded, err)
 	}
+}
+
+// wantLog checks what was logged since the last check: every line in want
+// appears, and none in reject.
+func (h *harness) wantLog(want, reject []string) {
+	h.t.Helper()
+	got := h.logs.take()
+	for _, w := range want {
+		if !strings.Contains(got, w) {
+			h.t.Errorf("log lacks %q:\n%s", w, got)
+		}
+	}
+	for _, r := range reject {
+		if strings.Contains(got, r) {
+			h.t.Errorf("log has %q:\n%s", r, got)
+		}
+	}
+}
+
+// A dry run logs what it would add and delete, never that it created or
+// deleted anything.
+var changeLines = []string{"created record", "deleted record", "updated record", "restored record", "adopted existing record", "overwrote", "removed entries"}
+
+func TestDryRunLogsOnlyWouldLines(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.DryRun = true })
+	h.run("app", "running", on, "dockhole.name=app.example.com")
+	h.sync("app")
+	h.wantLog([]string{`msg="dry run: would add" array=dns/cnameRecords entry=app.example.com,docker-host-1.example.com`}, changeLines)
+
+	// A later sync sees the would-be record, as a real run would see the
+	// written one: nothing to add again.
+	h.sync("app")
+	h.wantLog(nil, append([]string{"would add"}, changeLines...))
+
+	delete(h.dk.containers, "app")
+	h.sync("app")
+	h.wantLog([]string{`msg="dry run: would delete" array=dns/cnameRecords entry=app.example.com,docker-host-1.example.com`}, changeLines)
+
+	// After the would-delete, a new container wants the name afresh.
+	h.run("app2", "running", on, "dockhole.name=app.example.com")
+	h.sync("app2")
+	h.wantLog([]string{"would add"}, changeLines)
+	if len(h.ph.writes) != 0 {
+		t.Fatalf("dry run wrote %q", h.ph.writes)
+	}
+}
+
+func TestDryRunWouldDeleteExistingEntry(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.DryRun = true; c.OnConflict = config.ConflictOverwrite })
+	h.ph.cnames = []string{"app.example.com,elsewhere.example.com"}
+	h.run("app", "running", on, "dockhole.name=app.example.com")
+	h.sync("app")
+	h.wantLog([]string{"would delete", "app.example.com,elsewhere.example.com", "would add"}, changeLines)
+	// The overwritten entry stays deleted in the dry-run view.
+	h.sync("app")
+	h.wantLog(nil, append([]string{"would add", "would delete"}, changeLines...))
+}
+
+func TestDryRunWouldAdopt(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.DryRun = true; c.AdoptExisting = true })
+	h.ph.cnames = []string{"app.example.com,docker-host-1.example.com"}
+	h.run("app", "running", on, "dockhole.name=app.example.com")
+	h.sync("app")
+	h.wantLog([]string{"dry run: would adopt existing record"}, changeLines)
+}
+
+func TestRealRunLogsChanges(t *testing.T) {
+	h := newHarness(t)
+	h.run("app", "running", on, "dockhole.name=app.example.com")
+	h.sync("app")
+	h.wantLog([]string{"created record"}, []string{"dry run"})
+	delete(h.dk.containers, "app")
+	h.sync("app")
+	h.wantLog([]string{"deleted record"}, []string{"dry run"})
 }
 
 func TestStateIsPersisted(t *testing.T) {

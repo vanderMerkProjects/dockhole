@@ -50,11 +50,20 @@ type Engine struct {
 	// noted remembers the last message logged per key, so a problem that
 	// persists is logged once rather than on every reconcile.
 	noted map[string]string
+
+	// In dry run nothing reaches Pi-hole, so these remember what dockhole
+	// would have added and deleted, keyed by Entry.Key. They are laid over
+	// every new snapshot, so later syncs see the same Pi-hole a real run
+	// would and log the same would-add and would-delete lines.
+	dryAdded, dryDeleted map[pihole.Entry]pihole.Entry
 }
 
 // New returns an engine.
 func New(cfg *config.Config, dk Docker, ph Pihole, st *state.State, log *slog.Logger) *Engine {
-	return &Engine{cfg: cfg, dk: dk, ph: ph, st: st, log: log, now: time.Now, noted: map[string]string{}}
+	return &Engine{
+		cfg: cfg, dk: dk, ph: ph, st: st, log: log, now: time.Now, noted: map[string]string{},
+		dryAdded: map[pihole.Entry]pihole.Entry{}, dryDeleted: map[pihole.Entry]pihole.Entry{},
+	}
 }
 
 // batch carries one Pi-hole snapshot through a round of syncs.
@@ -134,6 +143,14 @@ func (e *Engine) begin(ctx context.Context) (*batch, error) {
 	if err != nil {
 		return nil, err
 	}
+	if e.cfg.DryRun {
+		for _, en := range e.dryDeleted {
+			recs.Remove(en)
+		}
+		for _, en := range e.dryAdded {
+			recs.Add(en)
+		}
+	}
 	return &batch{ctx: ctx, recs: recs}, nil
 }
 
@@ -210,7 +227,7 @@ func (e *Engine) ensure(b *batch, w Want, id, cname string) error {
 			r.Entries = append(r.Entries, en)
 		}
 		e.clearNote("name:" + w.Name)
-		log.Info("created record", "record", w.describe())
+		e.changed(log, slog.LevelInfo, "created record", "record", w.describe())
 
 	case sameEntries(have, want):
 		if !e.cfg.AdoptExisting {
@@ -222,7 +239,11 @@ func (e *Engine) ensure(b *batch, w Want, id, cname string) error {
 		e.st.Records[w.Name] = r
 		b.dirty = true
 		e.clearNote("name:" + w.Name)
-		log.Info("adopted existing record", "record", w.describe())
+		if e.cfg.DryRun {
+			log.Info("dry run: would adopt existing record", "record", w.describe())
+		} else {
+			log.Info("adopted existing record", "record", w.describe())
+		}
 
 	case e.cfg.OnConflict == config.ConflictSkip:
 		e.note("name:"+w.Name, slog.LevelWarn, "name already exists in Pi-hole with another target; skipping (ON_CONFLICT=skip)", log,
@@ -242,7 +263,7 @@ func (e *Engine) ensure(b *batch, w Want, id, cname string) error {
 			r.Entries = append(r.Entries, en)
 		}
 		e.clearNote("name:" + w.Name)
-		log.Warn("overwrote existing record (ON_CONFLICT=overwrite); it is restored when this record is removed",
+		e.changed(log, slog.LevelWarn, "overwrote existing record (ON_CONFLICT=overwrite); it is restored when this record is removed",
 			"replaced", describeEntries(have), "record", w.describe())
 	}
 	return nil
@@ -286,7 +307,7 @@ func (e *Engine) ensureOwned(b *batch, r *state.Record, w Want, id, cname string
 			if err := e.displace(b, r, foreign); err != nil {
 				return err
 			}
-			log.Warn("removed entries added outside dockhole for a name it manages (ON_CONFLICT=overwrite)", "removed", describeEntries(foreign))
+			e.changed(log, slog.LevelWarn, "removed entries added outside dockhole for a name it manages (ON_CONFLICT=overwrite)", "removed", describeEntries(foreign))
 		} else {
 			e.note("foreign:"+w.Name, slog.LevelWarn, "Pi-hole has entries for this name that dockhole did not write; leaving them (ON_CONFLICT=skip)", log,
 				"entries", describeEntries(foreign))
@@ -322,12 +343,12 @@ func (e *Engine) ensureOwned(b *batch, r *state.Record, w Want, id, cname string
 			r.Entries = append(r.Entries, en)
 		}
 		if same {
-			log.Info("restored record missing from Pi-hole", "record", w.describe())
+			e.changed(log, slog.LevelInfo, "restored record missing from Pi-hole", "record", w.describe())
 		}
 		changed = true
 	}
 	if !same {
-		log.Info("updated record", "from", describeRecord(r), "record", w.describe())
+		e.changed(log, slog.LevelInfo, "updated record", "from", describeRecord(r), "record", w.describe())
 		r.Type, r.Targets = w.Type, w.Targets
 	}
 	if r.Owners[id] != cname {
@@ -374,9 +395,9 @@ func (e *Engine) remove(b *batch, r *state.Record) error {
 	delete(e.st.Records, r.Name)
 	b.dirty = true
 	if len(r.Replaced) > 0 {
-		log.Info("deleted record and restored the entries it replaced", "record", describeRecord(r), "restored", describeEntries(r.Replaced))
+		e.changed(log, slog.LevelInfo, "deleted record and restored the entries it replaced", "record", describeRecord(r), "restored", describeEntries(r.Replaced))
 	} else {
-		log.Info("deleted record", "record", describeRecord(r))
+		e.changed(log, slog.LevelInfo, "deleted record", "record", describeRecord(r))
 	}
 	return nil
 }
@@ -416,6 +437,11 @@ func (e *Engine) newRecord(w Want, entries []pihole.Entry, id, cname string) *st
 func (e *Engine) add(b *batch, en pihole.Entry) error {
 	if e.cfg.DryRun {
 		e.log.Info("dry run: would add", "array", string(en.Kind), "entry", en.Raw)
+		if _, ok := e.dryDeleted[en.Key()]; ok {
+			delete(e.dryDeleted, en.Key())
+		} else {
+			e.dryAdded[en.Key()] = en
+		}
 	} else if err := e.ph.Add(b.ctx, en); err != nil {
 		return err
 	}
@@ -432,11 +458,25 @@ func (e *Engine) del(b *batch, en pihole.Entry) error {
 	}
 	if e.cfg.DryRun {
 		e.log.Info("dry run: would delete", "array", string(stored.Kind), "entry", stored.Raw)
+		if _, ok := e.dryAdded[stored.Key()]; ok {
+			delete(e.dryAdded, stored.Key())
+		} else {
+			e.dryDeleted[stored.Key()] = stored
+		}
 	} else if err := e.ph.Delete(b.ctx, stored); err != nil {
 		return err
 	}
 	b.recs.Remove(stored)
 	return nil
+}
+
+// changed logs a change dockhole made in Pi-hole. In dry run it logs nothing:
+// the would-add and would-delete lines already say what would change, and a
+// line claiming the change was made would be false.
+func (e *Engine) changed(log *slog.Logger, level slog.Level, msg string, args ...any) {
+	if !e.cfg.DryRun {
+		log.Log(context.Background(), level, msg, args...)
+	}
 }
 
 // permanent logs an error Pi-hole will keep returning (a rejected request)
