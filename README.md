@@ -54,8 +54,11 @@ volumes:
 2. Make sure `HOST_RECORD` resolves in Pi-hole, normally as a local A record
    for the Docker host (**Local DNS → DNS Records**). A CNAME pointing at a
    name Pi-hole can't answer for doesn't resolve.
-3. Start dockhole once with `DRY_RUN=true` and read the log: it lists every
-   record it would create or delete.
+3. Start dockhole once with `DRY_RUN=true` and read the log: every entry it
+   would write or remove shows as a `dry run: would add` or
+   `dry run: would delete` line. Nothing in a dry-run log says a record was
+   created or deleted. Dry run keeps track of what it would have done while it
+   runs, so removing a container later logs the matching `would delete`.
 
 [`docker-compose.yml`](docker-compose.yml) has every setting as a
 `${VARIABLE}`, ready to use as a Portainer stack with stack environment
