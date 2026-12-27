@@ -24,6 +24,7 @@ services:
       TRAEFIK_DOMAINS: ${TRAEFIK_DOMAINS:-}
       # Ownership
       CLEANUP: ${CLEANUP:-on_remove}
+      CLEANUP_DELAY: ${CLEANUP_DELAY:-30}
       ADOPT_EXISTING: ${ADOPT_EXISTING:-false}
       ON_CONFLICT: ${ON_CONFLICT:-skip}
       # Timing

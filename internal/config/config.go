@@ -58,6 +58,7 @@ type Config struct {
 	TraefikDomains  []string
 
 	Cleanup       string
+	CleanupDelay  time.Duration
 	AdoptExisting bool
 	OnConflict    string
 
@@ -95,6 +96,7 @@ func Load(getenv Getenv) (*Config, error) {
 	c.TraefikDomains = r.domains("TRAEFIK_DOMAINS")
 
 	c.Cleanup = r.choice("CLEANUP", CleanupOnRemove, CleanupNever, CleanupOnRemove, CleanupOnStop)
+	c.CleanupDelay = r.seconds("CLEANUP_DELAY", 30*time.Second, true)
 	c.AdoptExisting = r.boolean("ADOPT_EXISTING", false)
 	c.OnConflict = r.choice("ON_CONFLICT", ConflictSkip, ConflictSkip, ConflictOverwrite)
 

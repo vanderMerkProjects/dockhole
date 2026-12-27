@@ -34,6 +34,10 @@ type Record struct {
 	Replaced []pihole.Entry `json:"replaced,omitempty"`
 	Remnants []pihole.Entry `json:"remnants,omitempty"`
 	Created  time.Time      `json:"created"`
+	// Released is when the last owner let go of the record. The record is
+	// deleted CLEANUP_DELAY later unless a container claims the name first,
+	// so a container that is recreated keeps its record.
+	Released time.Time `json:"released,omitzero"`
 }
 
 // State is the whole file.

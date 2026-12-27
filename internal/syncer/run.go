@@ -8,9 +8,13 @@ import (
 	"time"
 )
 
-// Debounce is how long Run waits after an event for more to arrive, so a
-// stack starting ten containers costs one round of Pi-hole reads.
-var Debounce = time.Second
+// Debounce is how long Run waits for events to stop arriving before it
+// syncs, so a stack starting ten containers, or a container being recreated,
+// costs one round. DebounceMax caps the wait while events keep coming.
+var (
+	Debounce    = time.Second
+	DebounceMax = 10 * time.Second
+)
 
 // Runner queues work for an Engine and runs it on one goroutine, retrying
 // failures after RETRY_INTERVAL.
@@ -29,7 +33,16 @@ type Runner struct {
 
 // NewRunner returns a runner. Call Enqueue or EnqueueAll, then Run.
 func NewRunner(eng *Engine) *Runner {
-	return &Runner{eng: eng, pending: map[string]struct{}{}, wake: make(chan struct{}, 1), Health: func(error) {}}
+	r := &Runner{eng: eng, pending: map[string]struct{}{}, wake: make(chan struct{}, 1), Health: func(error) {}}
+	eng.holdCleanup = r.queued
+	return r
+}
+
+// queued reports whether work is waiting for the next round.
+func (r *Runner) queued() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.full || len(r.pending) > 0
 }
 
 // Enqueue schedules a sync of one container. Safe for concurrent use.
@@ -65,6 +78,7 @@ func (r *Runner) Run(ctx context.Context) {
 		tick = t.C
 	}
 	var retry <-chan time.Time
+	cleanup := r.cleanupTimer()
 	r.Health(nil)
 
 	for {
@@ -76,15 +90,18 @@ func (r *Runner) Run(ctx context.Context) {
 			continue
 		case <-retry:
 			retry = nil
+		case <-cleanup:
+			cleanup = nil
+			if retry != nil {
+				continue
+			}
 		case <-r.wake:
 			if retry != nil {
 				// A retry is already scheduled; the new work waits for it.
 				continue
 			}
-			select {
-			case <-ctx.Done():
+			if !r.quiet(ctx) {
 				return
-			case <-time.After(Debounce):
 			}
 		}
 
@@ -95,10 +112,42 @@ func (r *Runner) Run(ctx context.Context) {
 			r.eng.log.Warn("sync failed; will retry", "error", err, "retry_in", cfg.RetryInterval.String())
 			r.Health(err)
 			retry = time.After(cfg.RetryInterval)
+			cleanup = r.cleanupTimer()
 			continue
 		}
 		r.Health(nil)
+		cleanup = r.cleanupTimer()
 	}
+}
+
+// quiet waits until no event has arrived for Debounce, or DebounceMax has
+// passed. It returns false when ctx ends.
+func (r *Runner) quiet(ctx context.Context) bool {
+	settle := time.NewTimer(Debounce)
+	defer settle.Stop()
+	limit := time.NewTimer(DebounceMax)
+	defer limit.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-r.wake:
+			settle.Reset(Debounce)
+		case <-settle.C:
+			return true
+		case <-limit.C:
+			return true
+		}
+	}
+}
+
+// cleanupTimer fires when the next released record is due for deletion.
+func (r *Runner) cleanupTimer() <-chan time.Time {
+	next, ok := r.eng.NextCleanup()
+	if !ok {
+		return nil
+	}
+	return time.After(max(time.Until(next), 0))
 }
 
 // round runs everything queued. On failure the work is queued again.
@@ -111,10 +160,13 @@ func (r *Runner) round(ctx context.Context) error {
 	r.mu.Unlock()
 
 	var err error
-	if full {
+	switch {
+	case full:
 		err = r.eng.ReconcileAll(ctx)
-	} else {
+	case len(ids) > 0:
 		err = r.eng.SyncContainers(ctx, ids)
+	default:
+		err = r.eng.Sweep(ctx)
 	}
 	if err != nil {
 		r.mu.Lock()
@@ -128,8 +180,4 @@ func (r *Runner) round(ctx context.Context) error {
 }
 
 // Idle reports whether no work is queued (for tests).
-func (r *Runner) Idle() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return !r.full && len(r.pending) == 0
-}
+func (r *Runner) Idle() bool { return !r.queued() }

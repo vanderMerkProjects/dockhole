@@ -97,6 +97,7 @@ Every setting is an environment variable.
 | `ENABLE_BY_DEFAULT` | `true`, `false` | `false` | Whether containers without `dockhole.enable` are included. |
 | `TRAEFIK_DOMAINS` | domains | | Keep only Traefik names in these domains, comma-separated. Empty keeps all of them. |
 | `CLEANUP` | `never`, `on_remove`, `on_stop` | `on_remove` | When a record is deleted again. See [Ownership and cleanup](#ownership-and-cleanup). |
+| `CLEANUP_DELAY` | seconds, `0` = at once | `30` | How long a record whose container went away is kept, so a recreated container takes it over without the name disappearing. |
 | `ADOPT_EXISTING` | `true`, `false` | `false` | Whether an identical record that already exists is taken over, so cleanup may delete it later. |
 | `ON_CONFLICT` | `skip`, `overwrite` | `skip` | What happens when a name already exists with another target. Both are logged. |
 | `RECONCILE_ON_START` | `true`, `false` | `true` | Check all containers at start, then follow events. With `false`, only containers with new events are handled. |
@@ -167,15 +168,27 @@ own and leaves them all alone.
 | `on_stop` | the container stops. It is created again when the container starts. |
 | `never` | never. dockhole still creates records, and updates the ones it owns. |
 
+A record is not deleted the moment its container goes away. It waits
+`CLEANUP_DELAY` (30 seconds by default), and a container that asks for the
+name meanwhile takes it over. Redeploys, watchtower updates and
+`docker compose up` recreate a container by removing the old one and
+starting a new one; the new one keeps the record, and Pi-hole never sees the
+name disappear. The log shows `deleting it unless a container claims the name
+first` when the old container goes, then `kept record` when the new one
+claims the name. Without a container claiming it, the record is deleted when
+the delay is over. With `CLEANUP_DELAY=0`, the record is deleted at the end of
+the same sync, still after any new container in that sync claimed it.
+
 Records whose containers disappeared while dockhole wasn't running are
-cleaned up by the full check at start (`RECONCILE_ON_START=true`). Switching
-from `never` to another policy cleans up those records at the next full
-check.
+released by the full check at start (`RECONCILE_ON_START=true`) and deleted
+`CLEANUP_DELAY` later. Switching from `never` to another policy releases those
+records at the next full check.
 
 When several containers on one host ask for the same name with the same
 target, the record stays until the last of them goes away. If they ask for
 different targets, the first one keeps the name and the other is logged and
-skipped.
+skipped. When the first one goes away, the other one takes the name over in
+the same sync, as happens when a redeploy changes `dockhole.target`.
 
 ### Existing records
 
@@ -250,8 +263,9 @@ owns, and what Pi-hole holds. Then it fixes the difference with single-item
 events are harmless. After a dropped event stream, dockhole reconnects and
 asks Docker to replay events from where it left off.
 
-Events that arrive within a second are handled together, so starting a stack
-of ten containers costs one read of Pi-hole's records. Pi-hole reloads its
+dockhole waits until no event has arrived for a second (at most ten seconds
+while events keep coming) and handles them together, so starting a stack of
+ten containers costs one read of Pi-hole's records. Pi-hole reloads its
 DNS resolver after each change, so expect a short reload per created or
 deleted entry.
 

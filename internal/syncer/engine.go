@@ -56,6 +56,22 @@ type Engine struct {
 	// every new snapshot, so later syncs see the same Pi-hole a real run
 	// would and log the same would-add and would-delete lines.
 	dryAdded, dryDeleted map[pihole.Entry]pihole.Entry
+
+	// waiting holds, per name, the containers that asked for it while
+	// another container held it with a different target. When the holder
+	// lets go, they are synced again in the same round.
+	waiting map[string]map[string]struct{}
+
+	// cleanupRetry holds, per name, when to try deleting a released record
+	// again after Pi-hole rejected the delete, so a rejection is not retried
+	// in a tight loop.
+	cleanupRetry map[string]time.Time
+
+	// holdCleanup reports whether queued work is waiting (set by the
+	// runner). Released records are not deleted then: the queued work may be
+	// the container that claims the name, and the next round handles it
+	// first.
+	holdCleanup func() bool
 }
 
 // New returns an engine.
@@ -63,6 +79,8 @@ func New(cfg *config.Config, dk Docker, ph Pihole, st *state.State, log *slog.Lo
 	return &Engine{
 		cfg: cfg, dk: dk, ph: ph, st: st, log: log, now: time.Now, noted: map[string]string{},
 		dryAdded: map[pihole.Entry]pihole.Entry{}, dryDeleted: map[pihole.Entry]pihole.Entry{},
+		waiting: map[string]map[string]struct{}{}, cleanupRetry: map[string]time.Time{},
+		holdCleanup: func() bool { return false },
 	}
 }
 
@@ -99,17 +117,16 @@ func (e *Engine) ReconcileAll(ctx context.Context) error {
 		}
 	}
 	// Ownerless records are kept only with CLEANUP=never; after a switch
-	// to another policy they are cleaned up here.
+	// to another policy they are released here, and deleted once
+	// CLEANUP_DELAY has passed.
 	if e.cfg.Cleanup != config.CleanupNever {
 		for _, name := range slices.Sorted(maps.Keys(e.st.Records)) {
-			if r := e.st.Records[name]; len(r.Owners) == 0 {
-				if err := e.remove(b, r); err != nil {
-					return e.finish(b, err)
-				}
+			if r := e.st.Records[name]; len(r.Owners) == 0 && r.Released.IsZero() {
+				e.markReleased(b, r)
 			}
 		}
 	}
-	return e.finish(b, nil)
+	return e.finish(b, e.settle(b))
 }
 
 // SyncContainers syncs the given containers only.
@@ -122,20 +139,141 @@ func (e *Engine) SyncContainers(ctx context.Context, ids []string) error {
 		return err
 	}
 	for _, id := range ids {
-		c, err := e.dk.Inspect(ctx, id)
-		var cp *docker.Container
-		switch {
-		case errors.Is(err, docker.ErrNotFound):
-		case err != nil:
+		c, err := e.inspect(ctx, id)
+		if err != nil {
 			return e.finish(b, err)
-		default:
-			cp = &c
 		}
-		if err := e.syncOne(b, id, cp); err != nil {
+		if err := e.syncOne(b, id, c); err != nil {
 			return e.finish(b, err)
 		}
 	}
-	return e.finish(b, nil)
+	return e.finish(b, e.settle(b))
+}
+
+// Sweep deletes released records whose CLEANUP_DELAY has run out. It reads
+// Pi-hole only when one is due.
+func (e *Engine) Sweep(ctx context.Context) error {
+	next, ok := e.NextCleanup()
+	if !ok || e.now().Before(next) || e.holdCleanup() {
+		return nil
+	}
+	b, err := e.begin(ctx)
+	if err != nil {
+		return err
+	}
+	return e.finish(b, e.sweep(b))
+}
+
+// NextCleanup returns when the next released record is due for deletion,
+// or false when none is waiting.
+func (e *Engine) NextCleanup() (time.Time, bool) {
+	if e.cfg.Cleanup == config.CleanupNever {
+		return time.Time{}, false
+	}
+	var next time.Time
+	for _, r := range e.st.Records {
+		if due, ok := e.cleanupDue(r); ok && (next.IsZero() || due.Before(next)) {
+			next = due
+		}
+	}
+	return next, !next.IsZero()
+}
+
+// cleanupDue returns when a released record is to be deleted.
+func (e *Engine) cleanupDue(r *state.Record) (time.Time, bool) {
+	if len(r.Owners) > 0 || r.Released.IsZero() {
+		return time.Time{}, false
+	}
+	due := r.Released.Add(e.cfg.CleanupDelay)
+	if retry, ok := e.cleanupRetry[r.Name]; ok && retry.After(due) {
+		due = retry
+	}
+	return due, true
+}
+
+// inspect returns the container, or nil when it no longer exists.
+func (e *Engine) inspect(ctx context.Context, id string) (*docker.Container, error) {
+	c, err := e.dk.Inspect(ctx, id)
+	switch {
+	case errors.Is(err, docker.ErrNotFound):
+		return nil, nil
+	case err != nil:
+		return nil, err
+	}
+	return &c, nil
+}
+
+// settle ends a round. A container that was refused a name because another
+// container held it is synced again once the holder has let go, so a
+// recreated container with a new target takes over the name. Then released
+// records whose CLEANUP_DELAY has passed are deleted. Deleting only here,
+// after every container in the round has claimed its names, means the order
+// of the round does not matter: when the old and the new container of a
+// recreate share a round, the record stays even with CLEANUP_DELAY=0.
+func (e *Engine) settle(b *batch) error {
+	// Names are checked until none is free with containers waiting for it:
+	// a hand-over can release another name.
+	for handed := true; handed; {
+		handed = false
+		for _, name := range slices.Sorted(maps.Keys(e.waiting)) {
+			if r := e.st.Records[name]; r != nil && len(r.Owners) > 0 {
+				continue
+			}
+			for _, id := range slices.Sorted(maps.Keys(e.waiting[name])) {
+				e.unwait(name, id)
+				c, err := e.inspect(b.ctx, id)
+				if err == nil {
+					err = e.syncOne(b, id, c)
+				}
+				if err != nil {
+					// Still waiting; the retried round tries again.
+					e.wait(name, id)
+					return err
+				}
+				handed = true
+			}
+		}
+	}
+	return e.sweep(b)
+}
+
+// sweep deletes released records whose CLEANUP_DELAY has passed.
+func (e *Engine) sweep(b *batch) error {
+	if e.cfg.Cleanup == config.CleanupNever || e.holdCleanup() {
+		return nil
+	}
+	now := e.now()
+	for _, name := range slices.Sorted(maps.Keys(e.st.Records)) {
+		r := e.st.Records[name]
+		if due, ok := e.cleanupDue(r); !ok || now.Before(due) {
+			continue
+		}
+		if err := e.remove(b, r); err != nil {
+			return err
+		}
+		if _, left := e.st.Records[name]; left {
+			// Pi-hole rejected a delete (remove logged it); try again
+			// after RETRY_INTERVAL rather than on the next tick.
+			e.cleanupRetry[name] = now.Add(e.cfg.RetryInterval)
+		} else {
+			delete(e.cleanupRetry, name)
+		}
+	}
+	return nil
+}
+
+func (e *Engine) wait(name, id string) {
+	if e.waiting[name] == nil {
+		e.waiting[name] = map[string]struct{}{}
+	}
+	e.waiting[name][id] = struct{}{}
+}
+
+func (e *Engine) unwait(name, id string) {
+	delete(e.waiting[name], id)
+	if len(e.waiting[name]) == 0 {
+		delete(e.waiting, name)
+	}
 }
 
 func (e *Engine) begin(ctx context.Context) (*batch, error) {
@@ -199,6 +337,9 @@ func (e *Engine) syncOne(b *batch, id string, c *docker.Container) error {
 		e.noteProblems(id, cname, problems)
 	} else {
 		delete(e.noted, "container:"+id)
+		for name := range e.waiting {
+			e.unwait(name, id)
+		}
 	}
 
 	byName := map[string]Want{}
@@ -309,9 +450,11 @@ func (e *Engine) ensureOwned(b *batch, r *state.Record, w Want, id, cname string
 		}
 		e.note("claim:"+w.Name+":"+id, slog.LevelWarn, "name is already claimed by another container with a different target; skipping", log,
 			"claimed_by", strings.Join(slices.Sorted(maps.Values(r.Owners)), ", "), "existing", describeRecord(r), "wanted", w.describe())
+		e.wait(w.Name, id)
 		return nil
 	}
 	e.clearNote("claim:" + w.Name + ":" + id)
+	e.unwait(w.Name, id)
 
 	want := w.Entries()
 	// Entries for this name that dockhole did not write: someone added them
@@ -375,14 +518,22 @@ func (e *Engine) ensureOwned(b *batch, r *state.Record, w Want, id, cname string
 		r.Owners[id] = cname
 		changed = true
 	}
+	if !r.Released.IsZero() {
+		log.Info("kept record: a container claimed the name before it was deleted",
+			"released", e.now().Sub(r.Released).Round(time.Second).String()+" ago")
+		r.Released = time.Time{}
+		delete(e.cleanupRetry, r.Name)
+		changed = true
+	}
 	if changed {
 		b.dirty = true
 	}
 	return nil
 }
 
-// release drops container id as an owner of r, and removes the record when no
-// owner is left (unless CLEANUP=never).
+// release drops container id as an owner of r. When no owner is left the
+// record is released: settle deletes it once CLEANUP_DELAY has passed, unless
+// a container claims the name first (and never with CLEANUP=never).
 func (e *Engine) release(b *batch, r *state.Record, id string) error {
 	cname := r.Owners[id]
 	delete(r.Owners, id)
@@ -394,7 +545,18 @@ func (e *Engine) release(b *batch, r *state.Record, id string) error {
 		e.log.Info("container no longer uses record; keeping it (CLEANUP=never)", "name", r.Name, "container", cname)
 		return nil
 	}
-	return e.remove(b, r)
+	e.markReleased(b, r)
+	if e.cfg.CleanupDelay > 0 {
+		e.log.Info("container no longer uses record; deleting it unless a container claims the name first",
+			"name", r.Name, "container", cname, "delete_in", e.cfg.CleanupDelay.String())
+	}
+	return nil
+}
+
+// markReleased starts CLEANUP_DELAY for a record without owners.
+func (e *Engine) markReleased(b *batch, r *state.Record) {
+	r.Released = e.now().UTC()
+	b.dirty = true
 }
 
 // remove deletes a record dockhole owns and restores what it replaced.

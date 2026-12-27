@@ -33,6 +33,7 @@ func TestDefaults(t *testing.T) {
 		"prefix":    c.LabelPrefix == "dockhole",
 		"enable":    !c.EnableByDefault,
 		"cleanup":   c.Cleanup == CleanupOnRemove,
+		"delay":     c.CleanupDelay == 30*time.Second,
 		"adopt":     !c.AdoptExisting,
 		"conflict":  c.OnConflict == ConflictSkip,
 		"reconcile": c.ReconcileOnStart && c.ReconcileInterval == 0,
@@ -55,6 +56,7 @@ func TestAllOptions(t *testing.T) {
 		"RECORD_TYPE": "A", "HOST_IP": "192.0.2.10, 2001:db8::10", "HOST_RECORD": "",
 		"NAME_SOURCE": "both", "LABEL_PREFIX": "dns.example.", "ENABLE_BY_DEFAULT": "true",
 		"TRAEFIK_DOMAINS": "internal.example.com,.lan.example.com", "CLEANUP": "on_stop",
+		"CLEANUP_DELAY":  "0",
 		"ADOPT_EXISTING": "1", "ON_CONFLICT": "overwrite", "RECONCILE_ON_START": "false",
 		"RECONCILE_INTERVAL": "600", "RETRY_INTERVAL": "5", "DRY_RUN": "true",
 		"PIHOLE_URL": "http://192.0.2.2:8080/api", "LOG_LEVEL": "debug",
@@ -68,7 +70,7 @@ func TestAllOptions(t *testing.T) {
 	if c.RecordType != TypeA || len(c.HostIPs) != 2 || c.NameSource != SourceBoth || c.LabelPrefix != "dns.example" ||
 		!c.EnableByDefault || strings.Join(c.TraefikDomains, " ") != "internal.example.com lan.example.com" ||
 		c.Cleanup != CleanupOnStop || !c.AdoptExisting || c.OnConflict != ConflictOverwrite || c.ReconcileOnStart ||
-		c.ReconcileInterval != 10*time.Minute || c.RetryInterval != 5*time.Second || !c.DryRun ||
+		c.CleanupDelay != 0 || c.ReconcileInterval != 10*time.Minute || c.RetryInterval != 5*time.Second || !c.DryRun ||
 		c.PiholeURL != "http://192.0.2.2:8080" {
 		t.Fatalf("config = %+v", c)
 	}
@@ -79,12 +81,13 @@ func TestErrorsAreCollected(t *testing.T) {
 		"RECORD_TYPE":    "mx",
 		"CLEANUP":        "sometimes",
 		"RETRY_INTERVAL": "0",
+		"CLEANUP_DELAY":  "soon",
 		"HOST_IP":        "not-an-ip",
 	}))
 	if err == nil {
 		t.Fatal("want errors")
 	}
-	for _, want := range []string{"PIHOLE_URL is required", "PIHOLE_PASSWORD", "RECORD_TYPE", "CLEANUP", "RETRY_INTERVAL", "HOST_IP"} {
+	for _, want := range []string{"PIHOLE_URL is required", "PIHOLE_PASSWORD", "RECORD_TYPE", "CLEANUP", "CLEANUP_DELAY", "RETRY_INTERVAL", "HOST_IP"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error lacks %q:\n%v", want, err)
 		}
