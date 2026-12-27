@@ -7,7 +7,7 @@
 
 services:
   dockhole:
-    image: ghcr.io/OWNER/dockhole:latest
+    image: ghcr.io/vandermerkprojects/dockhole:latest
     restart: always
     environment:
       TZ: ${TZ:-UTC}

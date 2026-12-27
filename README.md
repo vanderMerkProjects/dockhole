@@ -32,7 +32,7 @@ With `HOST_RECORD=docker-host-1.example.com`, this creates the CNAME record
 ```yaml
 services:
   dockhole:
-    image: ghcr.io/OWNER/dockhole:latest
+    image: ghcr.io/vandermerkprojects/dockhole:latest
     restart: always
     environment:
       TZ: UTC
