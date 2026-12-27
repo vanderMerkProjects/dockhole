@@ -47,6 +47,7 @@ type fakePihole struct {
 	failWith      error // returned by every call when set
 	failAdd       error // returned by Add when set
 	rejectAdd     string
+	rejectDelete  bool // Delete fails with a permanent 403
 }
 
 func (f *fakePihole) setFail(err error) {
@@ -109,6 +110,9 @@ func (f *fakePihole) Delete(_ context.Context, e pihole.Entry) error {
 	defer f.mu.Unlock()
 	if f.failWith != nil {
 		return f.failWith
+	}
+	if f.rejectDelete {
+		return &pihole.APIError{Status: 403, Message: "Forbidden"}
 	}
 	f.writes = append(f.writes, "-"+e.Raw)
 	l := f.list(e.Kind)
@@ -825,5 +829,70 @@ func TestHandOverSurvivesRetry(t *testing.T) {
 	h.wantCNAMEs("app.example.com,two.example.com")
 	if r := h.st.Records["app.example.com"]; r == nil || r.Owners["new"] == "" {
 		t.Fatalf("record = %+v", r)
+	}
+}
+
+// Pi-hole rejecting the delete of a released record is retried after
+// RETRY_INTERVAL, not on every tick.
+func TestRejectedCleanupWaitsForRetryInterval(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.CleanupDelay = 30 * time.Second })
+	advance := h.clock()
+	h.run("app", "running", on, appName)
+	h.sync("app")
+	delete(h.dk.containers, "app")
+	h.sync("app")
+	h.ph.rejectDelete = true
+
+	advance(30 * time.Second)
+	sweep := func() {
+		t.Helper()
+		if err := h.eng.Sweep(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sweep()
+	h.wantOwned("app.example.com")
+	if next, ok := h.eng.NextCleanup(); !ok || !next.Equal(h.eng.now().Add(h.cfg.RetryInterval)) {
+		t.Fatalf("NextCleanup = %v %v, want now + RETRY_INTERVAL", next, ok)
+	}
+	reads := h.ph.readCount()
+	sweep()
+	if h.ph.readCount() != reads {
+		t.Fatal("retried the rejected delete before RETRY_INTERVAL")
+	}
+
+	h.ph.rejectDelete = false
+	advance(h.cfg.RetryInterval)
+	sweep()
+	h.wantCNAMEs()
+	if len(h.eng.cleanupRetry) != 0 {
+		t.Fatalf("cleanupRetry = %v", h.eng.cleanupRetry)
+	}
+}
+
+// While work is queued, released records wait: the queued work may be the
+// container that claims the name.
+func TestCleanupWaitsForQueuedWork(t *testing.T) {
+	h := newHarness(t)
+	h.run("app", "running", on, appName)
+	h.sync("app")
+	r := NewRunner(h.eng)
+	r.Enqueue("new")
+
+	delete(h.dk.containers, "app")
+	h.sync("app")
+	h.wantOwned("app.example.com")
+	if err := h.eng.Sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	h.wantOwned("app.example.com")
+
+	h.recreate("app", "new")
+	if err := r.round(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	h.wantCNAMEs("app.example.com,docker-host-1.example.com")
+	if rec := h.st.Records["app.example.com"]; rec.Owners["new"] == "" {
+		t.Fatalf("record = %+v", rec)
 	}
 }

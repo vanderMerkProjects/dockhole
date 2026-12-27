@@ -33,7 +33,16 @@ type Runner struct {
 
 // NewRunner returns a runner. Call Enqueue or EnqueueAll, then Run.
 func NewRunner(eng *Engine) *Runner {
-	return &Runner{eng: eng, pending: map[string]struct{}{}, wake: make(chan struct{}, 1), Health: func(error) {}}
+	r := &Runner{eng: eng, pending: map[string]struct{}{}, wake: make(chan struct{}, 1), Health: func(error) {}}
+	eng.holdCleanup = r.queued
+	return r
+}
+
+// queued reports whether work is waiting for the next round.
+func (r *Runner) queued() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.full || len(r.pending) > 0
 }
 
 // Enqueue schedules a sync of one container. Safe for concurrent use.
@@ -171,8 +180,4 @@ func (r *Runner) round(ctx context.Context) error {
 }
 
 // Idle reports whether no work is queued (for tests).
-func (r *Runner) Idle() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return !r.full && len(r.pending) == 0
-}
+func (r *Runner) Idle() bool { return !r.queued() }

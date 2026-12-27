@@ -61,6 +61,17 @@ type Engine struct {
 	// another container held it with a different target. When the holder
 	// lets go, they are synced again in the same round.
 	waiting map[string]map[string]struct{}
+
+	// cleanupRetry holds, per name, when to try deleting a released record
+	// again after Pi-hole rejected the delete, so a rejection is not retried
+	// in a tight loop.
+	cleanupRetry map[string]time.Time
+
+	// holdCleanup reports whether queued work is waiting (set by the
+	// runner). Released records are not deleted then: the queued work may be
+	// the container that claims the name, and the next round handles it
+	// first.
+	holdCleanup func() bool
 }
 
 // New returns an engine.
@@ -68,7 +79,8 @@ func New(cfg *config.Config, dk Docker, ph Pihole, st *state.State, log *slog.Lo
 	return &Engine{
 		cfg: cfg, dk: dk, ph: ph, st: st, log: log, now: time.Now, noted: map[string]string{},
 		dryAdded: map[pihole.Entry]pihole.Entry{}, dryDeleted: map[pihole.Entry]pihole.Entry{},
-		waiting: map[string]map[string]struct{}{},
+		waiting: map[string]map[string]struct{}{}, cleanupRetry: map[string]time.Time{},
+		holdCleanup: func() bool { return false },
 	}
 }
 
@@ -142,7 +154,7 @@ func (e *Engine) SyncContainers(ctx context.Context, ids []string) error {
 // Pi-hole only when one is due.
 func (e *Engine) Sweep(ctx context.Context) error {
 	next, ok := e.NextCleanup()
-	if !ok || e.now().Before(next) {
+	if !ok || e.now().Before(next) || e.holdCleanup() {
 		return nil
 	}
 	b, err := e.begin(ctx)
@@ -160,14 +172,23 @@ func (e *Engine) NextCleanup() (time.Time, bool) {
 	}
 	var next time.Time
 	for _, r := range e.st.Records {
-		if len(r.Owners) > 0 || r.Released.IsZero() {
-			continue
-		}
-		if due := r.Released.Add(e.cfg.CleanupDelay); next.IsZero() || due.Before(next) {
+		if due, ok := e.cleanupDue(r); ok && (next.IsZero() || due.Before(next)) {
 			next = due
 		}
 	}
 	return next, !next.IsZero()
+}
+
+// cleanupDue returns when a released record is to be deleted.
+func (e *Engine) cleanupDue(r *state.Record) (time.Time, bool) {
+	if len(r.Owners) > 0 || r.Released.IsZero() {
+		return time.Time{}, false
+	}
+	due := r.Released.Add(e.cfg.CleanupDelay)
+	if retry, ok := e.cleanupRetry[r.Name]; ok && retry.After(due) {
+		due = retry
+	}
+	return due, true
 }
 
 // inspect returns the container, or nil when it no longer exists.
@@ -218,17 +239,24 @@ func (e *Engine) settle(b *batch) error {
 
 // sweep deletes released records whose CLEANUP_DELAY has passed.
 func (e *Engine) sweep(b *batch) error {
-	if e.cfg.Cleanup == config.CleanupNever {
+	if e.cfg.Cleanup == config.CleanupNever || e.holdCleanup() {
 		return nil
 	}
 	now := e.now()
 	for _, name := range slices.Sorted(maps.Keys(e.st.Records)) {
 		r := e.st.Records[name]
-		if len(r.Owners) > 0 || r.Released.IsZero() || now.Before(r.Released.Add(e.cfg.CleanupDelay)) {
+		if due, ok := e.cleanupDue(r); !ok || now.Before(due) {
 			continue
 		}
 		if err := e.remove(b, r); err != nil {
 			return err
+		}
+		if _, left := e.st.Records[name]; left {
+			// Pi-hole rejected a delete (remove logged it); try again
+			// after RETRY_INTERVAL rather than on the next tick.
+			e.cleanupRetry[name] = now.Add(e.cfg.RetryInterval)
+		} else {
+			delete(e.cleanupRetry, name)
 		}
 	}
 	return nil
@@ -494,6 +522,7 @@ func (e *Engine) ensureOwned(b *batch, r *state.Record, w Want, id, cname string
 		log.Info("kept record: a container claimed the name before it was deleted",
 			"released", e.now().Sub(r.Released).Round(time.Second).String()+" ago")
 		r.Released = time.Time{}
+		delete(e.cleanupRetry, r.Name)
 		changed = true
 	}
 	if changed {

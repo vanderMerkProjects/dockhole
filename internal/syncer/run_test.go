@@ -110,3 +110,25 @@ func TestRunnerDeletesAfterCleanupDelay(t *testing.T) {
 		t.Fatalf("deleted after %v, before CLEANUP_DELAY", waited)
 	}
 }
+
+// A rejected cleanup does not make the runner spin.
+func TestRunnerRejectedCleanupDoesNotSpin(t *testing.T) {
+	Debounce = time.Millisecond
+	t.Cleanup(func() { Debounce = time.Second })
+	h := newHarness(t, func(c *config.Config) { c.CleanupDelay = time.Millisecond })
+	h.run("app", "running", on, appName)
+	r := startRunner(t, h)
+	r.Enqueue("app")
+	waitFor(t, func() bool { return len(h.ph.cnameList()) == 1 })
+
+	h.ph.mu.Lock()
+	h.ph.rejectDelete = true
+	h.ph.mu.Unlock()
+	delete(h.dk.containers, "app")
+	reads := h.ph.readCount()
+	r.Enqueue("app")
+	time.Sleep(200 * time.Millisecond)
+	if n := h.ph.readCount() - reads; n > 3 {
+		t.Fatalf("%d Pi-hole reads in 200ms after a rejected delete", n)
+	}
+}
