@@ -540,6 +540,51 @@ func TestDryRunWouldDeleteExistingEntry(t *testing.T) {
 	h.wantLog(nil, append([]string{"would add", "would delete"}, changeLines...))
 }
 
+// view returns the Pi-hole the next sync will see.
+func (h *harness) view() *pihole.Records {
+	h.t.Helper()
+	b, err := h.eng.begin(context.Background())
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return b.recs
+}
+
+// Someone adds the entry a dry run would add. Removing the container then
+// would delete it, and the next sync must not see it.
+func TestDryRunEntryAddedOutsideDockhole(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.DryRun = true })
+	entry := pihole.CNAMEEntry("app.example.com", "docker-host-1.example.com")
+	h.run("app", "running", on, "dockhole.name=app.example.com")
+	h.sync("app")
+	h.ph.cnames = []string{entry.Raw}
+	h.view()
+	delete(h.dk.containers, "app")
+	h.sync("app")
+	h.wantLog([]string{"would delete"}, changeLines)
+	if _, ok := h.view().Find(entry); ok {
+		t.Fatal("next sync still sees the entry dry run would delete")
+	}
+}
+
+// Someone deletes an entry a dry run would delete (one it overwrote).
+// Restoring it on removal would add it back, and the next sync must see it.
+func TestDryRunEntryDeletedOutsideDockhole(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.DryRun = true; c.OnConflict = config.ConflictOverwrite })
+	foreign := pihole.CNAMEEntry("app.example.com", "elsewhere.example.com")
+	h.ph.cnames = []string{foreign.Raw}
+	h.run("app", "running", on, "dockhole.name=app.example.com")
+	h.sync("app")
+	h.ph.cnames = nil
+	h.view()
+	delete(h.dk.containers, "app")
+	h.sync("app")
+	h.wantLog([]string{"would add", foreign.Raw}, changeLines)
+	if _, ok := h.view().Find(foreign); !ok {
+		t.Fatal("next sync lost the entry dry run would restore")
+	}
+}
+
 func TestDryRunWouldAdopt(t *testing.T) {
 	h := newHarness(t, func(c *config.Config) { c.DryRun = true; c.AdoptExisting = true })
 	h.ph.cnames = []string{"app.example.com,docker-host-1.example.com"}

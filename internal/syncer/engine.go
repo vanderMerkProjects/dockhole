@@ -144,14 +144,34 @@ func (e *Engine) begin(ctx context.Context) (*batch, error) {
 		return nil, err
 	}
 	if e.cfg.DryRun {
-		for _, en := range e.dryDeleted {
-			recs.Remove(en)
-		}
-		for _, en := range e.dryAdded {
-			recs.Add(en)
-		}
+		e.overlayDryRun(recs)
 	}
 	return &batch{ctx: ctx, recs: recs}, nil
+}
+
+// overlayDryRun lays the would-be changes over a fresh snapshot. A change
+// Pi-hole has since made by itself (someone added an entry dockhole would
+// add, or deleted one it would delete) is dropped first, so the overlay only
+// ever holds the difference from live Pi-hole, and add and del can cancel an
+// opposite change safely. An entry deleted and re-created between two syncs
+// looks untouched and stays hidden; restart a dry run for a fresh view.
+func (e *Engine) overlayDryRun(recs *pihole.Records) {
+	for k, en := range e.dryAdded {
+		if _, ok := recs.Find(en); ok {
+			delete(e.dryAdded, k)
+		}
+	}
+	for k, en := range e.dryDeleted {
+		if _, ok := recs.Find(en); !ok {
+			delete(e.dryDeleted, k)
+		}
+	}
+	for _, en := range e.dryDeleted {
+		recs.Remove(en)
+	}
+	for _, en := range e.dryAdded {
+		recs.Add(en)
+	}
 }
 
 // finish saves the state if it changed, also after a partial failure, so
