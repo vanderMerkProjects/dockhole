@@ -43,7 +43,9 @@ type fakePihole struct {
 	mu            sync.Mutex
 	hosts, cnames []string
 	writes        []string
+	reads         int
 	failWith      error // returned by every call when set
+	failAdd       error // returned by Add when set
 	rejectAdd     string
 }
 
@@ -56,10 +58,23 @@ func (f *fakePihole) setFail(err error) {
 func (f *fakePihole) Records(context.Context) (*pihole.Records, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.reads++
 	if f.failWith != nil {
 		return nil, f.failWith
 	}
 	return pihole.NewRecords(slices.Clone(f.hosts), slices.Clone(f.cnames)), nil
+}
+
+func (f *fakePihole) readCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.reads
+}
+
+func (f *fakePihole) cnameList() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.cnames)
 }
 
 func (f *fakePihole) list(k pihole.Kind) *[]string {
@@ -74,6 +89,9 @@ func (f *fakePihole) Add(_ context.Context, e pihole.Entry) error {
 	defer f.mu.Unlock()
 	if f.failWith != nil {
 		return f.failWith
+	}
+	if f.failAdd != nil {
+		return f.failAdd
 	}
 	if f.rejectAdd != "" && e.Raw == f.rejectAdd {
 		return &pihole.APIError{Status: 400, Message: "Invalid value"}
@@ -644,5 +662,168 @@ func TestIsPermanent(t *testing.T) {
 	}
 	if IsPermanent(io.EOF) {
 		t.Error("network errors are transient")
+	}
+}
+
+// ── recreated containers ───────────────────────────────────────────────────
+
+const appName = "dockhole.name=app.example.com"
+
+// clock fakes the engine's time and returns a function that moves it on.
+func (h *harness) clock() func(time.Duration) {
+	now := time.Date(2026, 1, 1, 4, 0, 0, 0, time.UTC)
+	h.eng.now = func() time.Time { return now }
+	return func(d time.Duration) { now = now.Add(d) }
+}
+
+// recreate replaces container from with to, both asking for app.example.com.
+func (h *harness) recreate(from, to string, labels ...string) {
+	delete(h.dk.containers, from)
+	h.run(to, "running", append([]string{on, appName}, labels...)...)
+}
+
+func (h *harness) wantNoWritesSince(n int) {
+	h.t.Helper()
+	if got := h.ph.writes[n:]; len(got) != 0 {
+		h.t.Fatalf("recreate wrote %q", got)
+	}
+}
+
+func TestRecreateInOneRoundKeepsRecord(t *testing.T) {
+	// Container IDs sort either way round; both orders must keep the record,
+	// also without a delay.
+	for _, order := range [][]string{{"a-old", "b-new"}, {"b-new", "a-old"}} {
+		h := newHarness(t)
+		h.run("a-old", "running", on, appName)
+		h.sync("a-old")
+		n := len(h.ph.writes)
+		h.recreate("a-old", "b-new")
+		h.sync(order...)
+		h.wantNoWritesSince(n)
+		h.wantCNAMEs("app.example.com,docker-host-1.example.com")
+		h.wantOwned("app.example.com")
+		if r := h.st.Records["app.example.com"]; len(r.Owners) != 1 || r.Owners["b-new"] == "" || !r.Released.IsZero() {
+			t.Fatalf("order %v: record = %+v", order, r)
+		}
+	}
+}
+
+func TestRecreateAcrossRoundsKeepsRecord(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.CleanupDelay = 30 * time.Second })
+	advance := h.clock()
+	h.run("old", "running", on, appName)
+	h.sync("old")
+	n := len(h.ph.writes)
+
+	delete(h.dk.containers, "old")
+	h.sync("old")
+	h.wantNoWritesSince(n)
+	h.wantLog([]string{"deleting it unless a container claims the name first"}, []string{"deleted record"})
+	if next, ok := h.eng.NextCleanup(); !ok || !next.Equal(h.eng.now().Add(30*time.Second)) {
+		t.Fatalf("NextCleanup = %v %v", next, ok)
+	}
+
+	advance(5 * time.Second)
+	h.recreate("old", "new")
+	h.sync("new")
+	h.wantNoWritesSince(n)
+	h.wantLog([]string{"kept record"}, []string{"deleted record", "created record"})
+	if _, ok := h.eng.NextCleanup(); ok {
+		t.Fatal("record still due for deletion after a container claimed it")
+	}
+	advance(time.Minute)
+	if err := h.eng.Sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	h.wantCNAMEs("app.example.com,docker-host-1.example.com")
+}
+
+func TestReleasedRecordDeletedAfterDelay(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.CleanupDelay = 30 * time.Second })
+	advance := h.clock()
+	h.run("app", "running", on, appName)
+	h.sync("app")
+	delete(h.dk.containers, "app")
+	h.sync("app")
+
+	reloaded, err := state.Load(h.cfg.StateFile, h.cfg.PiholeURL, func(string) {})
+	if err != nil || reloaded.Records["app.example.com"].Released.IsZero() {
+		t.Fatalf("release not saved: %+v %v", reloaded.Records["app.example.com"], err)
+	}
+
+	advance(29 * time.Second)
+	if err := h.eng.Sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	h.wantCNAMEs("app.example.com,docker-host-1.example.com")
+
+	advance(time.Second)
+	if err := h.eng.Sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	h.wantCNAMEs()
+	h.wantOwned()
+	if _, ok := h.eng.NextCleanup(); ok {
+		t.Fatal("nothing should be due")
+	}
+}
+
+// A restart after the container was removed releases the record instead of
+// deleting it at once, so a container started meanwhile can still claim it.
+func TestReconcileReleasesGoneOwner(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.CleanupDelay = 30 * time.Second })
+	advance := h.clock()
+	h.run("app", "running", on, appName)
+	h.sync("app")
+	delete(h.dk.containers, "app")
+	h.reconcile()
+	h.wantCNAMEs("app.example.com,docker-host-1.example.com")
+	advance(30 * time.Second)
+	h.reconcile()
+	h.wantCNAMEs()
+}
+
+// The new container asks for another target while the old one, stopped but
+// not yet removed, still holds the name. Once the old one goes, the new one
+// takes the name over in the same round.
+func TestRecreateWithNewTargetTakesOver(t *testing.T) {
+	h := newHarness(t)
+	h.run("old", "running", on, appName, "dockhole.target=one.example.com")
+	h.sync("old")
+	h.run("old", "exited", on, appName, "dockhole.target=one.example.com")
+	h.run("new", "running", on, appName, "dockhole.target=two.example.com")
+	h.sync("old", "new")
+	h.wantCNAMEs("app.example.com,one.example.com")
+
+	delete(h.dk.containers, "old")
+	h.sync("old")
+	h.wantCNAMEs("app.example.com,two.example.com")
+	if r := h.st.Records["app.example.com"]; r.Owners["new"] == "" || len(r.Owners) != 1 {
+		t.Fatalf("record = %+v", r)
+	}
+	if len(h.eng.waiting) != 0 {
+		t.Fatalf("waiting = %v", h.eng.waiting)
+	}
+}
+
+// A hand-over that fails on a Pi-hole error is tried again by the retried
+// round, although that round releases nothing new.
+func TestHandOverSurvivesRetry(t *testing.T) {
+	h := newHarness(t)
+	h.run("old", "running", on, appName, "dockhole.target=one.example.com")
+	h.sync("old")
+	h.run("new", "running", on, appName, "dockhole.target=two.example.com")
+	h.sync("new")
+
+	delete(h.dk.containers, "old")
+	h.ph.failAdd = io.ErrUnexpectedEOF
+	if err := h.eng.SyncContainers(context.Background(), []string{"old"}); err == nil {
+		t.Fatal("want an error to retry")
+	}
+	h.ph.failAdd = nil
+	h.sync("old") // the runner retries the same containers
+	h.wantCNAMEs("app.example.com,two.example.com")
+	if r := h.st.Records["app.example.com"]; r == nil || r.Owners["new"] == "" {
+		t.Fatalf("record = %+v", r)
 	}
 }

@@ -73,6 +73,7 @@ func run() error {
 		"name_source", cfg.NameSource,
 		"label_prefix", cfg.LabelPrefix,
 		"cleanup", cfg.Cleanup,
+		"cleanup_delay", cfg.CleanupDelay.String(),
 		"on_conflict", cfg.OnConflict,
 		"adopt_existing", cfg.AdoptExisting,
 		"dry_run", cfg.DryRun,
