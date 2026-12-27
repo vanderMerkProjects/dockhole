@@ -1,0 +1,506 @@
+package syncer
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"net/netip"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"dockhole/internal/config"
+	"dockhole/internal/docker"
+	"dockhole/internal/pihole"
+	"dockhole/internal/state"
+)
+
+// ── fakes ──────────────────────────────────────────────────────────────────
+
+type fakeDocker struct{ containers map[string]docker.Container }
+
+func (f *fakeDocker) List(context.Context) ([]docker.Container, error) {
+	var out []docker.Container
+	for _, c := range f.containers {
+		out = append(out, c)
+	}
+	return out, nil
+}
+
+func (f *fakeDocker) Inspect(_ context.Context, id string) (docker.Container, error) {
+	c, ok := f.containers[id]
+	if !ok {
+		return docker.Container{}, docker.ErrNotFound
+	}
+	return c, nil
+}
+
+type fakePihole struct {
+	mu            sync.Mutex
+	hosts, cnames []string
+	writes        []string
+	failWith      error // returned by every call when set
+	rejectAdd     string
+}
+
+func (f *fakePihole) setFail(err error) {
+	f.mu.Lock()
+	f.failWith = err
+	f.mu.Unlock()
+}
+
+func (f *fakePihole) Records(context.Context) (*pihole.Records, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failWith != nil {
+		return nil, f.failWith
+	}
+	return pihole.NewRecords(slices.Clone(f.hosts), slices.Clone(f.cnames)), nil
+}
+
+func (f *fakePihole) list(k pihole.Kind) *[]string {
+	if k == pihole.Hosts {
+		return &f.hosts
+	}
+	return &f.cnames
+}
+
+func (f *fakePihole) Add(_ context.Context, e pihole.Entry) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failWith != nil {
+		return f.failWith
+	}
+	if f.rejectAdd != "" && e.Raw == f.rejectAdd {
+		return &pihole.APIError{Status: 400, Message: "Invalid value"}
+	}
+	f.writes = append(f.writes, "+"+e.Raw)
+	l := f.list(e.Kind)
+	if !slices.Contains(*l, e.Raw) {
+		*l = append(*l, e.Raw)
+	}
+	return nil
+}
+
+func (f *fakePihole) Delete(_ context.Context, e pihole.Entry) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failWith != nil {
+		return f.failWith
+	}
+	f.writes = append(f.writes, "-"+e.Raw)
+	l := f.list(e.Kind)
+	*l = slices.DeleteFunc(*l, func(s string) bool { return s == e.Raw })
+	return nil
+}
+
+// ── harness ────────────────────────────────────────────────────────────────
+
+type harness struct {
+	t   *testing.T
+	cfg *config.Config
+	dk  *fakeDocker
+	ph  *fakePihole
+	st  *state.State
+	eng *Engine
+}
+
+func baseConfig() *config.Config {
+	return &config.Config{
+		PiholeURL:        "http://pihole.example.com",
+		HostRecord:       "docker-host-1.example.com",
+		RecordType:       config.TypeCNAME,
+		NameSource:       config.SourceLabel,
+		LabelPrefix:      "dockhole",
+		Cleanup:          config.CleanupOnRemove,
+		OnConflict:       config.ConflictSkip,
+		ReconcileOnStart: true,
+		RetryInterval:    time.Second,
+	}
+}
+
+func newHarness(t *testing.T, mutate ...func(*config.Config)) *harness {
+	t.Helper()
+	cfg := baseConfig()
+	for _, m := range mutate {
+		m(cfg)
+	}
+	cfg.StateFile = filepath.Join(t.TempDir(), "state.json")
+	st, err := state.Load(cfg.StateFile, cfg.PiholeURL, func(string) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &harness{t: t, cfg: cfg, dk: &fakeDocker{containers: map[string]docker.Container{}}, ph: &fakePihole{}, st: st}
+	h.eng = New(cfg, h.dk, h.ph, st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	return h
+}
+
+func (h *harness) run(name, state string, labels ...string) {
+	m := map[string]string{}
+	for _, l := range labels {
+		k, v, _ := strings.Cut(l, "=")
+		m[k] = v
+	}
+	h.dk.containers[name] = docker.Container{ID: name, Name: name, Labels: m, State: state}
+}
+
+func (h *harness) sync(ids ...string) {
+	h.t.Helper()
+	if err := h.eng.SyncContainers(context.Background(), ids); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func (h *harness) reconcile() {
+	h.t.Helper()
+	if err := h.eng.ReconcileAll(context.Background()); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func (h *harness) wantCNAMEs(want ...string) {
+	h.t.Helper()
+	got := slices.Sorted(slices.Values(h.ph.cnames))
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		h.t.Fatalf("cnameRecords = %q, want %q", got, want)
+	}
+}
+
+func (h *harness) wantHosts(want ...string) {
+	h.t.Helper()
+	got := slices.Sorted(slices.Values(h.ph.hosts))
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		h.t.Fatalf("hosts = %q, want %q", got, want)
+	}
+}
+
+func (h *harness) wantOwned(want ...string) {
+	h.t.Helper()
+	var got []string
+	for n := range h.st.Records {
+		got = append(got, n)
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		h.t.Fatalf("owned = %q, want %q", got, want)
+	}
+}
+
+const on = "dockhole.enable=true"
+
+// ── tests ──────────────────────────────────────────────────────────────────
+
+func TestCreatesCNAMEFromLabelsAndIsIdempotent(t *testing.T) {
+	h := newHarness(t)
+	h.run("app", "running", on, "dockhole.name=app.example.com, www.example.com")
+	h.reconcile()
+	h.wantCNAMEs("app.example.com,docker-host-1.example.com", "www.example.com,docker-host-1.example.com")
+	h.wantOwned("app.example.com", "www.example.com")
+
+	h.ph.writes = nil
+	h.reconcile()
+	h.sync("app")
+	if len(h.ph.writes) != 0 {
+		t.Fatalf("second run wrote %q", h.ph.writes)
+	}
+}
+
+func TestIgnoresContainersThatDoNotOptIn(t *testing.T) {
+	h := newHarness(t)
+	h.run("plain", "running", "dockhole.name=plain.example.com")
+	h.run("off", "running", "dockhole.enable=false", "dockhole.name=off.example.com")
+	h.run("bad", "running", "dockhole.enable=maybe", "dockhole.name=bad.example.com")
+	h.reconcile()
+	h.wantCNAMEs()
+}
+
+func TestEnableByDefaultMakesItOptOut(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.EnableByDefault = true })
+	h.run("plain", "running", "dockhole.name=plain.example.com")
+	h.run("off", "running", "dockhole.enable=false", "dockhole.name=off.example.com")
+	h.reconcile()
+	h.wantCNAMEs("plain.example.com,docker-host-1.example.com")
+}
+
+func TestCustomLabelPrefix(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.LabelPrefix = "dns.example" })
+	h.run("app", "running", "dns.example.enable=true", "dns.example.name=app.example.com")
+	h.run("other", "running", on, "dockhole.name=other.example.com")
+	h.reconcile()
+	h.wantCNAMEs("app.example.com,docker-host-1.example.com")
+}
+
+func TestCleanupOnRemoveKeepsStoppedAndDeletesRemoved(t *testing.T) {
+	h := newHarness(t)
+	h.run("app", "running", on, "dockhole.name=app.example.com")
+	h.sync("app")
+	h.run("app", "exited", on, "dockhole.name=app.example.com")
+	h.sync("app")
+	h.wantCNAMEs("app.example.com,docker-host-1.example.com")
+	delete(h.dk.containers, "app")
+	h.sync("app")
+	h.wantCNAMEs()
+	h.wantOwned()
+}
+
+func TestCleanupOnStopDeletesWhenStopped(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.Cleanup = config.CleanupOnStop })
+	h.run("app", "running", on, "dockhole.name=app.example.com")
+	h.sync("app")
+	h.run("app", "exited", on, "dockhole.name=app.example.com")
+	h.sync("app")
+	h.wantCNAMEs()
+	h.run("app", "running", on, "dockhole.name=app.example.com")
+	h.sync("app")
+	h.wantCNAMEs("app.example.com,docker-host-1.example.com")
+}
+
+func TestCleanupNeverKeepsRecordsUntilPolicyChanges(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.Cleanup = config.CleanupNever })
+	h.run("app", "running", on, "dockhole.name=app.example.com")
+	h.sync("app")
+	delete(h.dk.containers, "app")
+	h.sync("app")
+	h.wantCNAMEs("app.example.com,docker-host-1.example.com")
+	h.wantOwned("app.example.com")
+
+	// A new container may take over the ownerless record, even with a new target.
+	h.run("app2", "running", on, "dockhole.name=app.example.com", "dockhole.target=docker-host-2.example.com")
+	h.sync("app2")
+	h.wantCNAMEs("app.example.com,docker-host-2.example.com")
+	delete(h.dk.containers, "app2")
+	h.sync("app2")
+
+	// Switching the policy cleans up ownerless records on the next full reconcile.
+	h.cfg.Cleanup = config.CleanupOnRemove
+	h.reconcile()
+	h.wantCNAMEs()
+	h.wantOwned()
+}
+
+func TestExistingMatchingRecordIsNotAdoptedByDefault(t *testing.T) {
+	h := newHarness(t)
+	h.ph.cnames = []string{"app.example.com,docker-host-1.example.com"}
+	h.run("app", "running", on, "dockhole.name=app.example.com")
+	h.sync("app")
+	h.wantOwned()
+	delete(h.dk.containers, "app")
+	h.sync("app")
+	h.wantCNAMEs("app.example.com,docker-host-1.example.com")
+}
+
+func TestAdoptExistingTakesOverAndCleansUp(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.AdoptExisting = true })
+	h.ph.cnames = []string{"App.Example.com,docker-host-1.example.com"} // case differs
+	h.run("app", "running", on, "dockhole.name=app.example.com")
+	h.sync("app")
+	h.wantOwned("app.example.com")
+	if len(h.ph.writes) != 0 {
+		t.Fatalf("adopting wrote %q", h.ph.writes)
+	}
+	delete(h.dk.containers, "app")
+	h.sync("app")
+	h.wantCNAMEs()
+	if !slices.Equal(h.ph.writes, []string{"-App.Example.com,docker-host-1.example.com"}) {
+		t.Fatalf("writes = %q; the stored spelling must be deleted", h.ph.writes)
+	}
+}
+
+func TestConflictSkipLeavesExistingRecord(t *testing.T) {
+	h := newHarness(t)
+	h.ph.hosts = []string{"192.0.2.50 app.example.com"}
+	h.run("app", "running", on, "dockhole.name=app.example.com")
+	h.reconcile()
+	h.wantHosts("192.0.2.50 app.example.com")
+	h.wantCNAMEs()
+	h.wantOwned()
+}
+
+func TestConflictOverwriteReplacesAndRestores(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.OnConflict = config.ConflictOverwrite })
+	h.ph.hosts = []string{"192.0.2.50 app.example.com other.example.com"}
+	h.ph.cnames = []string{"app.example.com,elsewhere.example.com"}
+	h.run("app", "running", on, "dockhole.name=app.example.com")
+	h.sync("app")
+	h.wantHosts("192.0.2.50 other.example.com")
+	h.wantCNAMEs("app.example.com,docker-host-1.example.com")
+
+	delete(h.dk.containers, "app")
+	h.sync("app")
+	h.wantHosts("192.0.2.50 app.example.com other.example.com")
+	h.wantCNAMEs("app.example.com,elsewhere.example.com")
+	h.wantOwned()
+}
+
+func TestARecordsWithHostIPs(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) {
+		c.RecordType = config.TypeA
+		c.HostIPs = []netip.Addr{netip.MustParseAddr("2001:db8::10"), netip.MustParseAddr("192.0.2.10")}
+	})
+	h.run("app", "running", on, "dockhole.name=app.example.com")
+	h.sync("app")
+	h.wantHosts("192.0.2.10 app.example.com", "2001:db8::10 app.example.com")
+	delete(h.dk.containers, "app")
+	h.sync("app")
+	h.wantHosts()
+}
+
+func TestTargetAndTypeOverrides(t *testing.T) {
+	h := newHarness(t)
+	h.run("cn", "running", on, "dockhole.name=cn.example.com", "dockhole.target=docker-host-2.example.com.")
+	h.run("a", "running", on, "dockhole.name=a.example.com", "dockhole.type=a", "dockhole.target=192.0.2.20")
+	h.run("noaddr", "running", on, "dockhole.name=noaddr.example.com", "dockhole.type=a")
+	h.run("badtype", "running", on, "dockhole.name=bad.example.com", "dockhole.type=mx")
+	h.reconcile()
+	h.wantCNAMEs("cn.example.com,docker-host-2.example.com")
+	h.wantHosts("192.0.2.20 a.example.com")
+}
+
+func TestSelfCNAMEIsSkipped(t *testing.T) {
+	h := newHarness(t)
+	h.run("app", "running", on, "dockhole.name=docker-host-1.example.com,app.example.com")
+	h.sync("app")
+	h.wantCNAMEs("app.example.com,docker-host-1.example.com")
+}
+
+func TestNameSources(t *testing.T) {
+	rule := "traefik.http.routers.app.rule=Host(`app.example.com`) || Host(`app.internal.example.com`)"
+	cases := []struct {
+		source  string
+		domains []string
+		labels  []string
+		want    []string
+	}{
+		{config.SourceLabel, nil, []string{rule}, nil},
+		{config.SourceTraefik, nil, []string{rule, "dockhole.name=label.example.com"},
+			[]string{"app.example.com,docker-host-1.example.com", "app.internal.example.com,docker-host-1.example.com"}},
+		{config.SourceTraefik, []string{"internal.example.com"}, []string{rule},
+			[]string{"app.internal.example.com,docker-host-1.example.com"}},
+		{config.SourceBoth, nil, []string{rule, "dockhole.name=label.example.com"},
+			[]string{"label.example.com,docker-host-1.example.com"}},
+		{config.SourceBoth, []string{"internal.example.com"}, []string{rule},
+			[]string{"app.internal.example.com,docker-host-1.example.com"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.source+"/"+strings.Join(tc.domains, ","), func(t *testing.T) {
+			h := newHarness(t, func(c *config.Config) { c.NameSource = tc.source; c.TraefikDomains = tc.domains })
+			h.run("app", "running", append([]string{on}, tc.labels...)...)
+			h.sync("app")
+			h.wantCNAMEs(tc.want...)
+		})
+	}
+}
+
+func TestSharedNameIsDeletedWithLastOwner(t *testing.T) {
+	h := newHarness(t)
+	h.run("a", "running", on, "dockhole.name=app.example.com")
+	h.run("b", "running", on, "dockhole.name=app.example.com")
+	h.reconcile()
+	delete(h.dk.containers, "a")
+	h.sync("a")
+	h.wantCNAMEs("app.example.com,docker-host-1.example.com")
+	delete(h.dk.containers, "b")
+	h.sync("b")
+	h.wantCNAMEs()
+}
+
+func TestSecondContainerWithOtherTargetIsSkipped(t *testing.T) {
+	h := newHarness(t)
+	h.run("a", "running", on, "dockhole.name=app.example.com")
+	h.sync("a")
+	h.run("b", "running", on, "dockhole.name=app.example.com", "dockhole.target=docker-host-2.example.com")
+	h.sync("b")
+	h.wantCNAMEs("app.example.com,docker-host-1.example.com")
+	if _, ok := h.st.Records["app.example.com"].Owners["b"]; ok {
+		t.Fatal("b must not become an owner")
+	}
+}
+
+func TestRestoresRecordDeletedOutsideDockhole(t *testing.T) {
+	h := newHarness(t)
+	h.run("app", "running", on, "dockhole.name=app.example.com")
+	h.sync("app")
+	h.ph.cnames = nil
+	h.reconcile()
+	h.wantCNAMEs("app.example.com,docker-host-1.example.com")
+}
+
+func TestFullReconcileCleansUpContainersRemovedWhileDown(t *testing.T) {
+	h := newHarness(t)
+	h.run("app", "running", on, "dockhole.name=app.example.com")
+	h.sync("app")
+	delete(h.dk.containers, "app") // no event seen
+	h.reconcile()
+	h.wantCNAMEs()
+}
+
+func TestSyncContainersTouchesOnlyThoseContainers(t *testing.T) {
+	h := newHarness(t)
+	h.run("a", "running", on, "dockhole.name=a.example.com")
+	h.run("b", "running", on, "dockhole.name=b.example.com")
+	h.sync("a")
+	h.wantCNAMEs("a.example.com,docker-host-1.example.com")
+}
+
+func TestDryRunWritesNothing(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.DryRun = true })
+	h.run("app", "running", on, "dockhole.name=app.example.com")
+	h.reconcile()
+	if len(h.ph.writes) != 0 {
+		t.Fatalf("dry run wrote %q", h.ph.writes)
+	}
+	reloaded, err := state.Load(h.cfg.StateFile, h.cfg.PiholeURL, func(string) {})
+	if err != nil || len(reloaded.Records) != 0 {
+		t.Fatalf("dry run saved state: %v %v", reloaded, err)
+	}
+}
+
+func TestStateIsPersisted(t *testing.T) {
+	h := newHarness(t)
+	h.run("app", "running", on, "dockhole.name=app.example.com")
+	h.sync("app")
+	reloaded, err := state.Load(h.cfg.StateFile, h.cfg.PiholeURL, func(string) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := reloaded.Records["app.example.com"]
+	if r == nil || r.Owners["app"] != "app" || len(r.Entries) != 1 {
+		t.Fatalf("reloaded record = %+v", r)
+	}
+}
+
+func TestTransientErrorIsReturned(t *testing.T) {
+	h := newHarness(t)
+	h.ph.failWith = io.ErrUnexpectedEOF
+	h.run("app", "running", on, "dockhole.name=app.example.com")
+	if err := h.eng.ReconcileAll(context.Background()); err == nil {
+		t.Fatal("want an error to retry")
+	}
+}
+
+func TestRejectedWriteDoesNotBlockOthers(t *testing.T) {
+	h := newHarness(t)
+	h.ph.rejectAdd = "a.example.com,docker-host-1.example.com"
+	h.run("a", "running", on, "dockhole.name=a.example.com")
+	h.run("b", "running", on, "dockhole.name=b.example.com")
+	h.reconcile()
+	h.wantCNAMEs("b.example.com,docker-host-1.example.com")
+	h.wantOwned("b.example.com")
+}
+
+func TestIsPermanent(t *testing.T) {
+	for status, want := range map[int]bool{400: true, 404: true, 401: false, 429: false, 500: false} {
+		if got := IsPermanent(&pihole.APIError{Status: status}); got != want {
+			t.Errorf("IsPermanent(%d) = %v", status, got)
+		}
+	}
+	if IsPermanent(io.EOF) {
+		t.Error("network errors are transient")
+	}
+}
